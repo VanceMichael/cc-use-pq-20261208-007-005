@@ -4,12 +4,14 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { advisory, CYCLE, DISTRICT, handover, manifest, tile, track } from '../src/fixtures';
+import { LIMITS } from '../src/model';
 import { admit, icePeak, inspectTrack } from '../src/desk/admission';
 import { compareCycles } from '../src/desk/delta';
 import { receive } from '../src/desk/import';
 import { getCycle, Journal } from '../src/desk/journal';
 import { briefing, exportCycle } from '../src/desk/release';
 import { encodeArchive, scanArchive } from '../src/wire/archive';
+import { expansionBomb } from './helpers';
 
 function withDesk<T>(operation: (desk: Journal) => T): T {
   const root = mkdtempSync(join(tmpdir(), 'desk-test-'));
@@ -218,4 +220,31 @@ test('航迹解释随网格边界和置信度变化', () => {
   const raw = encodeArchive(manifest('station'), [tile()]);
   assert.throws(() => admit(scanArchive(raw), { district: 'OTHER', cycle: CYCLE, entries: [] }), /不一致/);
 });
+
+// 构造一个存储体积很小、但声明展开体积超过 8 MiB 归档预算的合成包（见 tests/helpers.ts）。
+
+test('展开预算超限的单件整体退回，留下可解释回执且不影响其他来源', () => withDesk(desk => {
+  complete(desk);
+  const bomb = expansionBomb();
+  assert.ok(bomb.length < LIMITS.archiveBytes);
+  const blocked = receive(desk, bomb);
+  assert.equal(blocked.state, 'blocked');
+  if (!('receipt' in blocked)) throw new Error('退回归档应带回执');
+  const terminal = blocked.receipt.issues.find(issue => issue.terminal);
+  assert.equal(terminal?.code, 'expansion-budget');
+  assert.match(terminal?.message ?? '', /预算/);
+  // 整包退回：周期台账不新增任何记录，其他来源的资料保持可查询。
+  const current = getCycle(desk.view(), DISTRICT);
+  assert.deepEqual(current?.entries.map(item => item.entry.value.kind), ['tile', 'track', 'advisory']);
+  assert.deepEqual(briefing(desk, DISTRICT)?.counts, { tile: 1, track: 1, advisory: 1 });
+  // 同一炸弹重投识别为重复，不产生第二条回执、不增加序号。
+  const sequence = desk.view().sequence;
+  const again = receive(desk, bomb);
+  assert.equal(again.state, 'duplicate');
+  assert.equal(desk.view().sequence, sequence);
+  // 被退回之后，正常归档仍可继续入账并得到正确回执。
+  const follow = ingest(desk, [tile({}, 77)], 'station');
+  assert.equal(follow.state, 'committed');
+  assert.deepEqual(briefing(desk, DISTRICT)?.counts, { tile: 2, track: 1, advisory: 1 });
+}));
 

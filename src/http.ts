@@ -1,9 +1,7 @@
 import { createServer, IncomingMessage, Server, ServerResponse } from 'node:http';
 import { InputError, integerIn, isIssuer, LIMITS, validDistrict, WireError } from './model';
-import { Journal } from './desk/journal';
-import { briefing, exportCycle } from './desk/release';
-import { receive } from './desk/import';
-import { scanArchive } from './wire/archive';
+import { DeskStore } from './desk/store';
+import { briefingSnapshot, exportSnapshot } from './desk/release';
 
 export interface DeskHTTPOptions {
   directory: string;
@@ -89,7 +87,7 @@ async function readBody(req: IncomingMessage): Promise<Buffer> {
   return Buffer.concat(parts, size);
 }
 
-function receipts(url: URL, journal: Journal): Reply {
+function receipts(url: URL, store: DeskStore): Reply {
   parameters(url, new Set(['district', 'digest', 'state', 'offset', 'limit']));
   const district = url.searchParams.get('district');
   const digest = url.searchParams.get('digest');
@@ -101,7 +99,8 @@ function receipts(url: URL, journal: Journal): Reply {
     throw new HTTPError(400, '回执状态无效');
   }
   const { offset, limit } = paging(url);
-  const snapshot = journal.view();
+  // 查询直接读取 worker 已提交的内存快照，不与上传事务争抢磁盘或事件循环。
+  const snapshot = store.view();
   const matching = snapshot.receipts.filter(receipt => (district === null || receipt.district === district)
     && (digest === null || receipt.digest === digest) && (state === null || receipt.state === state)).reverse();
   const page = matching.slice(offset, offset + limit);
@@ -116,19 +115,18 @@ function receipts(url: URL, journal: Journal): Reply {
   };
 }
 
-function routeBrief(url: URL, journal: Journal, district: string): Reply {
+function routeBrief(url: URL, store: DeskStore, district: string): Reply {
   parameters(url, new Set(['cycle']));
-  const info = briefing(journal, district, minuteParam(url, 'cycle'));
+  const info = briefingSnapshot(store.view(), district, minuteParam(url, 'cycle'));
   if (!info) throw new HTTPError(404, '找不到可查询的区段周期');
   return { status: 200, body: info };
 }
 
-function routeExport(url: URL, journal: Journal, district: string): Reply {
+function routeExport(url: URL, store: DeskStore, district: string): Reply {
   parameters(url, new Set(['issuer', 'cycle']));
   const issuer = url.searchParams.get('issuer');
   if (!isIssuer(issuer)) throw new HTTPError(400, '交接来源无效');
-  const cycle = minuteParam(url, 'cycle');
-  const bytes = exportCycle(journal, district, issuer, cycle);
+  const bytes = exportSnapshot(store.view(), district, issuer, minuteParam(url, 'cycle'));
   return {
     status: 200,
     bytes,
@@ -136,25 +134,26 @@ function routeExport(url: URL, journal: Journal, district: string): Reply {
   };
 }
 
-function views(req: IncomingMessage, url: URL, journal: Journal): Reply {
+function views(req: IncomingMessage, url: URL, store: DeskStore): Reply {
   requireMethod(req, 'GET');
   if (url.pathname === '/' || url.pathname === '/health') {
     parameters(url, new Set());
     return { status: 200, body: { service: '海冰交接台', status: 'running' } };
   }
-  if (url.pathname === '/receipts') return receipts(url, journal);
+  if (url.pathname === '/receipts') return receipts(url, store);
   const path = /^\/districts\/([A-Z][A-Z0-9-]{1,23})\/(brief|archive)$/u.exec(url.pathname);
-  if (path?.[2] === 'brief') return routeBrief(url, journal, path[1]);
-  if (path?.[2] === 'archive') return routeExport(url, journal, path[1]);
+  if (path?.[2] === 'brief') return routeBrief(url, store, path[1]);
+  if (path?.[2] === 'archive') return routeExport(url, store, path[1]);
   throw new HTTPError(404, '没有此入口');
 }
 
-async function upload(req: IncomingMessage, url: URL, journal: Journal): Promise<Reply> {
+async function upload(req: IncomingMessage, url: URL, store: DeskStore): Promise<Reply> {
   requireMethod(req, 'POST');
   parameters(url, new Set());
   const bytes = await readBody(req);
   if (url.pathname === '/inspect') {
-    const scan = scanArchive(bytes);
+    // 解码同样放在 worker 线程，zip-bomb 式输入不会卡住主事件循环上的查询。
+    const scan = await store.inspect(bytes);
     return {
       status: scan.issues.some(issue => issue.terminal) ? 422 : 200,
       body: {
@@ -168,7 +167,7 @@ async function upload(req: IncomingMessage, url: URL, journal: Journal): Promise
       },
     };
   }
-  const outcome = receive(journal, bytes);
+  const outcome = await store.receive(bytes);
   const invalid = outcome.state === 'invalid' || outcome.state === 'blocked';
   return {
     status: invalid ? 422 : outcome.state === 'duplicate' ? 200 : 201,
@@ -203,11 +202,11 @@ function send(response: ServerResponse, reply: Reply): void {
 export function createDeskServer(options: DeskHTTPOptions): Server {
   const maximum = options.maxUploads ?? 3;
   if (!integerIn(maximum, 1, 12)) throw new RangeError('并发上传容量应为 1 到 12');
-  const journal = new Journal(options.directory);
+  const store = new DeskStore(options.directory);
   let uploads = 0;
   async function handle(request: IncomingMessage): Promise<Reply> {
     const url = new URL(request.url ?? '/', 'http://localhost');
-    if (url.pathname !== '/archive' && url.pathname !== '/inspect') return views(request, url, journal);
+    if (url.pathname !== '/archive' && url.pathname !== '/inspect') return views(request, url, store);
     validateEncoding(request);
     if (uploads >= maximum) {
       request.resume();
@@ -215,7 +214,7 @@ export function createDeskServer(options: DeskHTTPOptions): Server {
     }
     uploads += 1;
     try {
-      return await upload(request, url, journal);
+      return await upload(request, url, store);
     } finally {
       uploads -= 1;
     }
@@ -228,6 +227,11 @@ export function createDeskServer(options: DeskHTTPOptions): Server {
     });
   });
   server.headersTimeout = 10000;
+  // 接收开始前先完成 worker 初始化，避免首个请求承担线程启动延迟。
+  void store.start().catch(error => {
+    process.stderr.write('桌面事务工作线程启动失败：' + (error instanceof Error ? error.message : String(error)) + '\n');
+  });
+  server.on('close', () => store.close());
   return server;
 }
 

@@ -147,11 +147,47 @@ test('记录被声明为压缩时检查实际消费长度和展开长度', () =>
   assert.equal(scanArchive(tooSmall).issues[0].code, 'inflate');
   const oversized = Buffer.from(compressed);
   oversized.writeUInt32BE(LIMITS.expandedFrameBytes + 1, offset + 10);
-  assert.equal(scanArchive(oversized).issues[0].code, 'expansion-budget');
+  const budgetIssue = scanArchive(oversized).issues[0];
+  assert.equal(budgetIssue.code, 'expansion-budget');
+  assert.equal(budgetIssue.terminal, true);
   const appended = Buffer.concat([compressed, Buffer.from([0])]);
   appended.writeUInt32BE(appended.length - offset - 18, offset + 6);
   appended.writeUInt32BE(crc32(appended.subarray(offset + 18)), offset + 14);
   assert.equal(scanArchive(appended).issues[0].code, 'expanded-length');
+});
+
+test('多帧累计展开体积超过归档预算时整包退回，且不展开任何越界帧', () => {
+  // 每个帧声明 128 KiB 展开体积（帧本身仍在 96 KiB 存储预算内），
+  // 第 65 帧会使累计声明超过 8 MiB 的归档展开预算。
+  const frameExpanded = LIMITS.expandedFrameBytes;
+  const frameCount = 65;
+  const payload = Buffer.alloc(40, 0);
+  const writer = new Writer();
+  writer.add(Buffer.from('ICED'));
+  writer.u8(1);
+  writer.u8(0);
+  writer.u32(25000);
+  writer.text('LDW-EAST');
+  writer.u16(frameCount);
+  for (let frame = 0; frame < frameCount; frame += 1) {
+    writer.u8(0);
+    writer.u8(0);
+    writer.u32(frame + 1);
+    writer.u32(payload.length);
+    writer.u32(frameExpanded);
+    writer.u32(crc32(payload));
+    writer.add(payload);
+  }
+  const bomb = writer.finish();
+  assert.ok(bomb.length < LIMITS.archiveBytes);
+  const scan = scanArchive(bomb);
+  // 预算在第 65 帧触发且为终端错误，扫描立即停止，任何越界帧都不会被展开或保留。
+  const issue = scan.issues.find(item => item.code === 'expansion-budget');
+  assert.ok(issue);
+  assert.equal(issue?.terminal, true);
+  assert.equal(issue?.frame, 64);
+  assert.equal(scan.footprint.expandedBytes, frameExpanded * 64);
+  assert.ok(scan.issues.some(item => item.terminal));
 });
 
 test('合法校验和不能代替内部网格游程约束', () => {

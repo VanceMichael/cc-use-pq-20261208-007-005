@@ -169,6 +169,10 @@ export class Journal {
   }
 
   edit<T>(operation: (ledger: Ledger) => Edit<T>): T {
+    return this.editWithLedger(operation).result;
+  }
+
+  editWithLedger<T>(operation: (ledger: Ledger) => Edit<T>): { result: T; ledger: Ledger; changed: boolean } {
     mkdirSync(dirname(this.path), { recursive: true, mode: 0o700 });
     const marker = this.path + '.lock';
     const fd = lock(marker);
@@ -181,7 +185,7 @@ export class Journal {
         assertStored(ledger);
         commit(this.path, ledger);
       }
-      return edited.result;
+      return { result: edited.result, ledger, changed: edited.changed };
     } finally {
       closeSync(fd);
       unlinkSync(marker);

@@ -10,6 +10,7 @@ import { CYCLE, DISTRICT, handover } from '../src/fixtures';
 import { LIMITS } from '../src/model';
 import { Journal } from '../src/desk/journal';
 import { scanArchive } from '../src/wire/archive';
+import { expansionBomb } from './helpers';
 
 async function deskServer<T>(run: (url: URL, directory: string) => Promise<T>, maxUploads?: number): Promise<T> {
   const directory = mkdtempSync(join(tmpdir(), 'ice-http-test-'));
@@ -147,5 +148,30 @@ test('台账接收冲突与格式错误区分对调用者有意义', () => deskS
   assert.equal(badHeader.status, 422);
   assert.equal((await badHeader.json()).state, 'invalid');
   assert.equal(journal.view().receipts.length, 0);
+}));
+
+test('展开预算超限的归档在工作线程被整包退回，回执可回查且不连累其他来源', () => deskServer(async url => {
+  const bomb = expansionBomb();
+  const rejected = await post(url, bomb);
+  assert.equal(rejected.status, 422);
+  const body = await rejected.json();
+  assert.equal(body.state, 'blocked');
+  const terminal = body.receipt.issues.find((issue: { terminal: boolean }) => issue.terminal);
+  assert.equal(terminal.code, 'expansion-budget');
+  assert.equal(terminal.terminal, true);
+  for (const fixture of handover()) {
+    const response = await post(url, fixture.bytes);
+    assert.equal(response.status, 201);
+    assert.equal((await response.json()).state, 'committed');
+  }
+  const listing = await (await fetch(new URL('/receipts?state=blocked', url))).json();
+  assert.equal(listing.total, 1);
+  assert.ok(listing.items[0].issues.some((issue: { code: string }) => issue.code === 'expansion-budget'));
+  const again = await post(url, bomb);
+  assert.equal(again.status, 200);
+  assert.equal((await again.json()).state, 'duplicate');
+  const brief = await (await fetch(new URL('/districts/' + DISTRICT + '/brief?cycle=' + CYCLE, url))).json();
+  assert.deepEqual(brief.counts, { tile: 1, track: 1, advisory: 1 });
+  assert.ok(bomb.length < LIMITS.archiveBytes);
 }));
 

@@ -1,7 +1,7 @@
 import { Entry, InputError, integerIn, isIssuer, Issuer, LIMITS, Manifest, validDistrict } from '../model';
 import { encodeArchive } from '../wire/archive';
 import { icePeak } from './admission';
-import { getCycle, Journal } from './journal';
+import { getCycle, Journal, Ledger } from './journal';
 
 export interface Briefing {
   district: string;
@@ -16,9 +16,8 @@ function validateLookup(district: string, minute?: number): void {
   }
 }
 
-export function briefing(journal: Journal, district: string, minute?: number): Briefing | undefined {
-  validateLookup(district, minute);
-  const cycle = getCycle(journal.view(), district, minute);
+function briefingFromLedger(ledger: Ledger, district: string, minute?: number): Briefing | undefined {
+  const cycle = getCycle(ledger, district, minute);
   if (!cycle) return undefined;
   const counts: Briefing['counts'] = { tile: 0, track: 0, advisory: 0 };
   const routes: Briefing['routes'] = [];
@@ -46,10 +45,18 @@ export function briefing(journal: Journal, district: string, minute?: number): B
   return { district, cycle: cycle.cycle, counts, routes };
 }
 
-export function exportCycle(journal: Journal, district: string, issuer: Issuer, minute?: number): Buffer {
+export function briefing(journal: Journal, district: string, minute?: number): Briefing | undefined {
   validateLookup(district, minute);
-  if (!isIssuer(issuer)) throw new InputError('交接来源无效');
-  const cycle = getCycle(journal.view(), district, minute);
+  return briefingFromLedger(journal.view(), district, minute);
+}
+
+export function briefingSnapshot(ledger: Ledger, district: string, minute?: number): Briefing | undefined {
+  validateLookup(district, minute);
+  return briefingFromLedger(ledger, district, minute);
+}
+
+function exportFromLedger(ledger: Ledger, district: string, issuer: Issuer, minute?: number): Buffer {
+  const cycle = getCycle(ledger, district, minute);
   if (!cycle) throw new InputError('未找到要交接的周期');
   const exported = cycle.entries.filter(item => item.issuer === issuer).map(item => item.entry);
   if (!exported.length) throw new InputError('所选来源没有可交接记录');
@@ -57,3 +64,14 @@ export function exportCycle(journal: Journal, district: string, issuer: Issuer, 
   return encodeArchive(manifest, exported);
 }
 
+export function exportCycle(journal: Journal, district: string, issuer: Issuer, minute?: number): Buffer {
+  validateLookup(district, minute);
+  if (!isIssuer(issuer)) throw new InputError('交接来源无效');
+  return exportFromLedger(journal.view(), district, issuer, minute);
+}
+
+export function exportSnapshot(ledger: Ledger, district: string, issuer: Issuer, minute?: number): Buffer {
+  validateLookup(district, minute);
+  if (!isIssuer(issuer)) throw new InputError('交接来源无效');
+  return exportFromLedger(ledger, district, issuer, minute);
+}

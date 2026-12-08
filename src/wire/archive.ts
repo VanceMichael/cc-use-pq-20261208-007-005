@@ -164,11 +164,19 @@ export function scanArchive(bytes: Buffer): Scan {
       if (!kind || stored > LIMITS.storedFrameBytes) {
         throw new WireError('frame-format', '记录类型或记录体积不受支持');
       }
+      // 预算判定先于校验和解压：仅凭头部声明即可拒收，避免小型压缩包消耗任何解码资源。
+      // 展开预算属于接收方的整包预算，超限单件整体退回，不保留其中任何记录。
+      if (expanded > LIMITS.expandedFrameBytes || result.footprint.expandedBytes + expanded > LIMITS.expansionPerArchive) {
+        result.issues.push({
+          frame: index, offset, key,
+          code: 'expansion-budget',
+          message: '归档声明的展开体积超过接收预算，整包退回',
+          terminal: true,
+        });
+        break;
+      }
       if (crc32(payload) !== checksum) {
         throw new WireError('checksum', '记录校验失败');
-      }
-      if (expanded > LIMITS.expandedFrameBytes || result.footprint.expandedBytes + expanded > LIMITS.expansionPerArchive) {
-        throw new WireError('expansion-budget', '归档展开体积余量不足');
       }
       result.footprint.expandedBytes += expanded;
       const item = decodePayload(kind, key, rawPayload(payload, flags, expanded));
